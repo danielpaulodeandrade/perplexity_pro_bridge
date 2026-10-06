@@ -1,13 +1,17 @@
 import asyncio
+import json
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
+
 ROOT = Path(__file__).resolve().parents[3]
 PROFILE_DIR = ROOT / ".browser_profile"
 PERPLEXITY_HOSTS = {"www.perplexity.ai", "perplexity.ai"}
+DOM_CAPTURE_DIR = ROOT / "data" / "captures" / "web_dom"
 
 
 class PerplexityClient:
@@ -43,9 +47,9 @@ class PerplexityClient:
         if self._page is None:
             self._page = pages[0] if pages else await self._context.new_page()
             await self._page.goto(
-            "https://www.perplexity.ai/",
-            wait_until="domcontentloaded",
-        )
+                "https://www.perplexity.ai/",
+                wait_until="domcontentloaded",
+            )
 
         await self._page.locator("#ask-input").wait_for(
             state="visible",
@@ -55,6 +59,7 @@ class PerplexityClient:
     async def stop(self) -> None:
         if self._context:
             await self._context.close()
+
         if self._pw:
             await self._pw.stop()
 
@@ -99,28 +104,297 @@ class PerplexityClient:
         }
 
     async def _copy_last(self, timeout_ms: int = 1_500) -> str | None:
-        button = self._page.get_by_role("button", name="Copiar", exact=True).last
+        button = self._page.get_by_role(
+            "button",
+            name="Copiar",
+            exact=True,
+        ).last
 
         try:
-            await button.wait_for(state="visible", timeout=timeout_ms)
+            await button.wait_for(
+                state="visible",
+                timeout=timeout_ms,
+            )
         except PlaywrightTimeoutError:
             return None
 
         try:
-            await self._page.evaluate("navigator.clipboard.writeText('')")
-            await button.click(force=True, timeout=5_000)
+            await self._page.evaluate(
+                "navigator.clipboard.writeText('')"
+            )
+            await button.click(
+                force=True,
+                timeout=5_000,
+            )
             await asyncio.sleep(0.15)
-            text = await self._page.evaluate("navigator.clipboard.readText()")
+
+            text = await self._page.evaluate(
+                "navigator.clipboard.readText()"
+            )
+
             return text.strip() or None
+
         except PlaywrightTimeoutError:
             return None
 
-    async def ask(self, prompt: str, timeout_s: float = 120) -> str:
+    async def _capture_dom(
+        self,
+        diagnostic_id: str,
+        phase: str,
+    ) -> None:
+        try:
+            structure = await self._page.evaluate(
+                r"""
+                () => {
+                    const describe = (element) => {
+                        const attributes = {};
+
+                        for (const name of [
+                            "id",
+                            "class",
+                            "role",
+                            "aria-label",
+                            "aria-busy",
+                            "aria-disabled",
+                            "aria-live",
+                            "data-testid",
+                            "data-state",
+                            "data-message-id",
+                            "data-turn-id"
+                        ]) {
+                            const value = element.getAttribute(name);
+
+                            if (value !== null) {
+                                attributes[name] = value.slice(0, 300);
+                            }
+                        }
+
+                        const rect = element.getBoundingClientRect();
+                        const style = getComputedStyle(element);
+
+                        return {
+                            tag: element.tagName.toLowerCase(),
+                            attributes,
+                            visible: (
+                                rect.width > 0 &&
+                                rect.height > 0 &&
+                                style.visibility !== "hidden" &&
+                                style.display !== "none"
+                            ),
+                            disabled: Boolean(element.disabled),
+                            child_count: element.children.length
+                        };
+                    };
+
+                    const ancestors = (element) => {
+                        const result = [];
+                        let current = element;
+
+                        for (
+                            let depth = 0;
+                            current && depth < 16;
+                            depth++, current = current.parentElement
+                        ) {
+                            const metadata = describe(current);
+
+                            metadata.data_attributes = Object.fromEntries(
+                                Array.from(current.attributes)
+                                    .filter(attribute =>
+                                        attribute.name.startsWith("data-")
+                                    )
+                                    .map(attribute => [
+                                        attribute.name,
+                                        attribute.value.slice(0, 160)
+                                    ])
+                            );
+
+                            metadata.controls = Array.from(
+                                current.querySelectorAll(
+                                    "button, [role='button']"
+                                )
+                            ).slice(0, 20).map(button => (
+                                button.getAttribute("aria-label") ||
+                                button.getAttribute("title") ||
+                                ""
+                            ).slice(0, 80));
+
+                            result.push(metadata);
+                        }
+
+                        return result;
+                    };
+
+                    const editor = document.querySelector("#ask-input");
+
+                    const buttons = Array.from(
+                        document.querySelectorAll(
+                            "button, [role='button']"
+                        )
+                    );
+
+                    const copyButtons = buttons.filter((button) => {
+                        const label = (
+                            button.getAttribute("aria-label") || ""
+                        ).trim();
+
+                        const text = (button.innerText || "").trim();
+
+                        return (
+                            /^(copiar|copy)$/i.test(label) ||
+                            /^(copiar|copy)$/i.test(text)
+                        );
+                    });
+
+                    const namedButtons = buttons.flatMap((button) => {
+                        const label = (
+                            button.getAttribute("aria-label") ||
+                            button.getAttribute("title") ||
+                            button.innerText ||
+                            ""
+                        ).trim();
+
+                        if (!label) {
+                            return [];
+                        }
+
+                        return [{
+                            ...describe(button),
+                            name: label.slice(0, 100)
+                        }];
+                    });
+
+                    const responseBlocks = Array.from(
+                        document.querySelectorAll(
+                            "[data-workflow-final-text]"
+                        )
+                    );
+
+                    const responseStructure = responseBlocks
+                        .slice(-3)
+                        .map((response) => {
+                            const candidates = [];
+                            let current = response.parentElement;
+
+                            for (
+                                let depth = 1;
+                                current && depth <= 12;
+                                depth++, current = current.parentElement
+                            ) {
+                                const queryCopies = current.querySelectorAll(
+                                    "button[aria-label='Copiar consulta']"
+                                ).length;
+
+                                if (queryCopies > 0) {
+                                    candidates.push({
+                                        depth,
+                                        ...describe(current),
+                                        query_copy_count: queryCopies,
+                                        response_count: current.querySelectorAll(
+                                            "[data-workflow-final-text]"
+                                        ).length,
+                                        footer_count: current.querySelectorAll(
+                                            "[data-workflow-text-footer]"
+                                        ).length,
+                                        data_attributes: Object.fromEntries(
+                                            Array.from(current.attributes)
+                                                .filter(attribute =>
+                                                    attribute.name.startsWith(
+                                                        "data-"
+                                                    )
+                                                )
+                                                .map(attribute => [
+                                                    attribute.name,
+                                                    attribute.value.slice(
+                                                        0, 160
+                                                    )
+                                                ])
+                                        )
+                                    });
+
+                                    if (candidates.length >= 3) {
+                                        break;
+                                    }
+                                }
+                            }
+
+                            return {
+                                response: describe(response),
+                                footer_count: response.querySelectorAll(
+                                    "[data-workflow-text-footer]"
+                                ).length,
+                                turn_candidates: candidates
+                            };
+                        });
+
+                    return {
+                        response_block_count: responseBlocks.length,
+                        response_structure: responseStructure,
+                        editor: editor ? ancestors(editor) : null,
+                        copy_button_count: copyButtons.length,
+                        copy_buttons: copyButtons.slice(-4).map(ancestors),
+                        named_buttons: namedButtons.slice(-40),
+                        busy_elements: Array.from(
+                            document.querySelectorAll(
+                                "[aria-busy='true']"
+                            )
+                        ).slice(-20).map(describe)
+                    };
+                }
+                """
+            )
+
+            DOM_CAPTURE_DIR.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            path = (
+                DOM_CAPTURE_DIR
+                / f"{diagnostic_id}_{phase}.json"
+            )
+
+            path.write_text(
+                json.dumps(
+                    {
+                        "diagnostic_id": diagnostic_id,
+                        "phase": phase,
+                        "structure": structure,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            print(f"[web-dom] Captura: {path}")
+
+        except Exception as error:
+            # O diagnóstico não deve interromper o fluxo existente.
+            print(
+                "[web-dom] Falha no diagnóstico: "
+                f"{type(error).__name__}: {error}"
+            )
+
+    async def ask(
+        self,
+        prompt: str,
+        timeout_s: float = 120,
+    ) -> str:
         async with self._lock:
+            diagnostic_id = f"dom_{uuid.uuid4().hex}"
+            observed_new_text = False
+
+            await self._capture_dom(
+                diagnostic_id,
+                "before",
+            )
+
             baseline = await self._copy_last()
 
             copy_buttons = self._page.get_by_role(
-                "button", name="Copiar", exact=True
+                "button",
+                name="Copiar",
+                exact=True,
             )
 
             print(
@@ -132,19 +406,41 @@ class PerplexityClient:
             last_observation = None
 
             editor = self._page.locator("#ask-input")
-            await editor.wait_for(state="visible", timeout=30_000)
+            await editor.wait_for(
+                state="visible",
+                timeout=30_000,
+            )
             await editor.click()
             await editor.fill(prompt)
             await editor.press("Enter")
 
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout_s
+
+            await self._capture_dom(
+                diagnostic_id,
+                "submitted",
+            )
+
             previous = None
             stable_reads = 0
 
             while loop.time() < deadline:
                 await asyncio.sleep(2)
                 text = await self._copy_last()
+
+                if (
+                    not observed_new_text
+                    and text
+                    and text != baseline
+                    and text != prompt.strip()
+                ):
+                    observed_new_text = True
+
+                    await self._capture_dom(
+                        diagnostic_id,
+                        "first_changed_text",
+                    )
 
                 observation = (
                     await copy_buttons.count(),
@@ -158,19 +454,38 @@ class PerplexityClient:
                         f"igual_baseline={text == baseline}; "
                         f"texto={text[:160] if text else None!r}"
                     )
+
                     last_observation = observation
 
-                if not text or text == baseline or text == prompt.strip():
+                if (
+                    not text
+                    or text == baseline
+                    or text == prompt.strip()
+                ):
                     previous = None
                     stable_reads = 0
                     continue
 
                 if text == previous:
                     stable_reads += 1
+
                     if stable_reads >= 1:
+                        await self._capture_dom(
+                            diagnostic_id,
+                            "accepted",
+                        )
+
                         return text
+
                 else:
                     previous = text
                     stable_reads = 0
 
-            raise TimeoutError("Resposta não obtida dentro do tempo limite.")
+            await self._capture_dom(
+                diagnostic_id,
+                "timeout",
+            )
+
+            raise TimeoutError(
+                "Resposta não obtida dentro do tempo limite."
+            )

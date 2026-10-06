@@ -35,3 +35,5 @@ data/audit/
 # Backups locais de código
 *.bak
 src/ppro_bridge/read_probe_bkp.py
+
+scripts/
