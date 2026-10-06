@@ -119,6 +119,18 @@ class PerplexityClient:
         async with self._lock:
             baseline = await self._copy_last()
 
+            copy_buttons = self._page.get_by_role(
+                "button", name="Copiar", exact=True
+            )
+
+            print(
+                "[perplexity-client] Antes do envio: "
+                f"copiar={await copy_buttons.count()}; "
+                f"baseline={baseline[:160] if baseline else None!r}"
+            )
+
+            last_observation = None
+
             editor = self._page.locator("#ask-input")
             await editor.wait_for(state="visible", timeout=30_000)
             await editor.click()
@@ -133,6 +145,20 @@ class PerplexityClient:
             while loop.time() < deadline:
                 await asyncio.sleep(2)
                 text = await self._copy_last()
+
+                observation = (
+                    await copy_buttons.count(),
+                    text,
+                )
+
+                if observation != last_observation:
+                    print(
+                        "[perplexity-client] Observação: "
+                        f"copiar={observation[0]}; "
+                        f"igual_baseline={text == baseline}; "
+                        f"texto={text[:160] if text else None!r}"
+                    )
+                    last_observation = observation
 
                 if not text or text == baseline or text == prompt.strip():
                     previous = None

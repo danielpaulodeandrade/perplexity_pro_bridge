@@ -359,39 +359,116 @@ def issue_read(state, model, stream):
     }, "tool_calls")
 
 
-def find_result(messages, state):
-    candidates = []
-    for index, message in enumerate(messages):
-        if not isinstance(message, dict) or message.get("role") != "assistant":
+def existing_tool_call_ids(messages):
+    ids = set()
+
+    for message in messages:
+        if (
+            not isinstance(message, dict)
+            or message.get("role") != "assistant"
+        ):
             continue
-        calls = message.get("tool_calls") or []
+
+        calls = message.get("tool_calls")
         if not isinstance(calls, list):
             continue
+
         for call in calls:
             if not isinstance(call, dict):
                 continue
-            function = call.get("function")
-            if not isinstance(function, dict) or function.get("name") != "Read":
-                continue
-            try:
-                args = json.loads(function.get("arguments", ""))
-            except (ValueError, TypeError):
-                continue
-            if args != read_arguments(state):
-                continue
+
             cid = call.get("id")
-            if not isinstance(cid, str) or not cid:
-                continue
-            results = [m for m in messages[index + 1:]
-                       if isinstance(m, dict) and m.get("role") == "tool"
-                       and m.get("tool_call_id") == cid]
-            if len(results) == 1:
-                candidates.append((cid, results[0]))
+            if isinstance(cid, str) and cid:
+                ids.add(cid)
+
+    return ids
+
+
+def find_result(messages, state):
+    # Usa somente o turno de ferramentas mais recente.
+    latest_turn = None
+
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+
+        if (
+            not isinstance(message, dict)
+            or message.get("role") != "assistant"
+        ):
+            continue
+
+        calls = message.get("tool_calls")
+        if isinstance(calls, list) and calls:
+            latest_turn = (index, calls)
+            break
+
+    if latest_turn is None:
+        raise ValueError("Turno de ferramentas não encontrado.")
+
+    index, calls = latest_turn
+    candidates = []
+
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+
+        function = call.get("function")
+        if (
+            not isinstance(function, dict)
+            or function.get("name") != "Read"
+        ):
+            continue
+
+        try:
+            args = json.loads(function.get("arguments", ""))
+        except (ValueError, TypeError):
+            continue
+
+        if args != read_arguments(state):
+            continue
+
+        cid = call.get("id")
+        if not isinstance(cid, str) or not cid:
+            continue
+
+        candidates.append(cid)
+
     if len(candidates) != 1:
-        raise ValueError("Não há uma associação única para a página solicitada.")
-    cid, result = candidates[0]
-    print(f"[read-probe] Associação: emitido={state['call_id']}, recebido={cid}")
-    return result
+        raise ValueError(
+            "O turno mais recente não contém uma única "
+            "chamada Read correspondente à página solicitada."
+        )
+
+    cid = candidates[0]
+    known_ids = state["known_tool_call_ids"]
+
+    if cid in known_ids:
+        raise ValueError(
+            "A chamada Read pertence ao histórico ou já foi processada."
+        )
+
+    results = [
+        message
+        for message in messages[index + 1:]
+        if isinstance(message, dict)
+        and message.get("role") == "tool"
+        and message.get("tool_call_id") == cid
+    ]
+
+    if len(results) != 1:
+        raise ValueError(
+            "Não há um único retorno para a chamada Read atual."
+        )
+
+    known_ids.add(cid)
+
+    print(
+        "[read-probe] Associação atual: "
+        f"emitido={state['call_id']}, recebido={cid}; "
+        f"offset={state['offset']}"
+    )
+
+    return results[0]
 
 
 def extract_page(result, offset):
@@ -469,14 +546,50 @@ def build_parts(lines, tid, file_path):
 async def checked_ask(client, state, prompt, label):
     if len(prompt) > MAX_PROMPT_CHARS:
         raise ValueError("Mensagem acima do limite de prompt.")
+
     browser = await client.browser_status()
-    if not browser.get("is_perplexity") or browser.get("chat_id") != state["chat_id"]:
+    if (
+        not browser.get("is_perplexity")
+        or browser.get("chat_id") != state["chat_id"]
+    ):
         raise ValueError("Chat web mudou; transferência interrompida.")
-    answer = await client.ask(prompt)
-    after = await client.browser_status()
-    if after.get("chat_id") != state["chat_id"]:
-        raise ValueError("Chat web mudou durante o envio.")
-    save_capture(f"{state['id']}_{label}", {"prompt": prompt, "answer": answer})
+
+    print(
+        f"[read-probe] Web: transferência={state['id']}; "
+        f"etapa={label}; caracteres={len(prompt)}"
+    )
+
+    try:
+        answer = await client.ask(prompt)
+
+        after = await client.browser_status()
+        if (
+            not after.get("is_perplexity")
+            or after.get("chat_id") != state["chat_id"]
+        ):
+            raise ValueError("Chat web mudou durante o envio.")
+
+    except Exception as error:
+        save_capture(
+            f"{state['id']}_{label}_error",
+            {
+                "prompt": prompt,
+                "error_type": type(error).__name__,
+                "error": str(error),
+            },
+        )
+        raise
+
+    save_capture(
+        f"{state['id']}_{label}",
+        {"prompt": prompt, "answer": answer},
+    )
+
+    print(
+        f"[read-probe] Web: etapa={label}; "
+        f"resposta={answer[:160]!r}"
+    )
+
     return answer
 
 
@@ -760,6 +873,7 @@ async def completions(request: Request):
                 "reference": lines,
                 "collected": [],
                 "offset": 1,
+                "known_tool_call_ids": existing_tool_call_ids(messages),
             }
 
             print(
