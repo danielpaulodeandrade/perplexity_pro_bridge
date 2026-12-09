@@ -51,9 +51,13 @@ class PerplexityClient:
                 wait_until="domcontentloaded",
             )
 
-        await self._page.locator("#ask-input").wait_for(
+        editor = self._page.locator(
+            "[data-composer='true'] div.composer-editable"
+        ).first
+
+        await editor.wait_for(
             state="visible",
-            timeout=30_000,
+            timeout=60_000,
         )
 
     async def stop(self) -> None:
@@ -82,7 +86,10 @@ class PerplexityClient:
         path_parts = [part for part in parsed.path.split("/") if part]
 
         chat_id = None
-        if len(path_parts) >= 2 and path_parts[0] == "search":
+        if (
+            len(path_parts) >= 2
+            and path_parts[0] in {"search", "session"}
+        ):
             chat_id = path_parts[1]
 
         is_perplexity = host in PERPLEXITY_HOSTS
@@ -103,35 +110,84 @@ class PerplexityClient:
             "chat_id": chat_id,
         }
 
-    async def _copy_last(self, timeout_ms: int = 1_500) -> str | None:
-        button = self._page.get_by_role(
+    async def _copy_last(
+        self,
+        entry_id: str,
+        timeout_ms: int = 1_500,
+    ) -> str | None:
+        query = self._page.locator(
+            "[data-workflow-entry="
+            + json.dumps(entry_id)
+            + "]"
+        )
+
+        query_count = await query.count()
+        if query_count == 0:
+            return None
+        if query_count != 1:
+            raise RuntimeError("Identificador de consulta duplicado.")
+
+        parent = query.locator(
+            "xpath=ancestor::*["
+            ".//*[@data-workflow-final-text]"
+            "][1]"
+        )
+
+        if await parent.count() == 0:
+            return None
+
+        wrapper = parent.locator(":scope > *").filter(
+            has=query
+        )
+
+        if await wrapper.count() != 1:
+            raise RuntimeError(
+                "Não foi possível isolar o bloco da consulta."
+            )
+
+        neighbor = wrapper.locator(
+            "xpath=following-sibling::*[1]"
+        )
+        response = neighbor.locator(
+            "[data-workflow-final-text]"
+        )
+
+        response_count = await response.count()
+        if response_count == 0:
+            return None
+        if response_count != 1:
+            raise RuntimeError(
+                "Mais de uma resposta no bloco vizinho."
+            )
+
+        button = response.get_by_role(
             "button",
             name="Copiar",
             exact=True,
-        ).last
+        )
+
+        button_count = await button.count()
+        if button_count == 0:
+            return None
+        if button_count != 1:
+            raise RuntimeError(
+                "Mais de um botão Copiar na resposta."
+            )
 
         try:
             await button.wait_for(
                 state="visible",
                 timeout=timeout_ms,
             )
-        except PlaywrightTimeoutError:
-            return None
-
-        try:
             await self._page.evaluate(
                 "navigator.clipboard.writeText('')"
             )
-            await button.click(
-                force=True,
-                timeout=5_000,
-            )
+            await button.click(timeout=5_000)
             await asyncio.sleep(0.15)
 
             text = await self._page.evaluate(
                 "navigator.clipboard.readText()"
             )
-
             return text.strip() or None
 
         except PlaywrightTimeoutError:
@@ -196,6 +252,14 @@ class PerplexityClient:
                             depth++, current = current.parentElement
                         ) {
                             const metadata = describe(current);
+
+                            metadata.response_count = current.querySelectorAll(
+                                "[data-workflow-final-text]"
+                            ).length;
+
+                            metadata.copy_count = current.querySelectorAll(
+                                "button[aria-label='Copiar']"
+                            ).length;
 
                             metadata.data_attributes = Object.fromEntries(
                                 Array.from(current.attributes)
@@ -319,6 +383,7 @@ class PerplexityClient:
 
                             return {
                                 response: describe(response),
+                                ancestors: ancestors(response),
                                 footer_count: response.querySelectorAll(
                                     "[data-workflow-text-footer]"
                                 ).length,
@@ -375,6 +440,7 @@ class PerplexityClient:
                 f"{type(error).__name__}: {error}"
             )
 
+
     async def ask(
         self,
         prompt: str,
@@ -382,33 +448,27 @@ class PerplexityClient:
     ) -> str:
         async with self._lock:
             diagnostic_id = f"dom_{uuid.uuid4().hex}"
-            observed_new_text = False
+            entries = self._page.locator("[data-workflow-entry]")
 
-            await self._capture_dom(
-                diagnostic_id,
-                "before",
-            )
+            await self._capture_dom(diagnostic_id, "before")
 
-            baseline = await self._copy_last()
-
-            copy_buttons = self._page.get_by_role(
-                "button",
-                name="Copiar",
-                exact=True,
-            )
+            before_ids = set(await entries.evaluate_all(
+                "(elements) => elements.map("
+                "el => el.getAttribute('data-workflow-entry'))"
+            ))
 
             print(
                 "[perplexity-client] Antes do envio: "
-                f"copiar={await copy_buttons.count()}; "
-                f"baseline={baseline[:160] if baseline else None!r}"
+                f"consultas={len(before_ids)}"
             )
 
-            last_observation = None
+            editor = self._page.locator(
+                "[data-composer='true'] div.composer-editable"
+            ).first
 
-            editor = self._page.locator("#ask-input")
             await editor.wait_for(
                 state="visible",
-                timeout=30_000,
+                timeout=60_000,
             )
             await editor.click()
             await editor.fill(prompt)
@@ -417,75 +477,138 @@ class PerplexityClient:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout_s
 
-            await self._capture_dom(
-                diagnostic_id,
-                "submitted",
-            )
+            await self._capture_dom(diagnostic_id, "submitted")
 
+            target_id = None
             previous = None
-            stable_reads = 0
+            observed_text = False
+            last_observation = None
+            last_generation_state = None
+            generation_seen = False
 
             while loop.time() < deadline:
                 await asyncio.sleep(2)
-                text = await self._copy_last()
 
-                if (
-                    not observed_new_text
-                    and text
-                    and text != baseline
-                    and text != prompt.strip()
-                ):
-                    observed_new_text = True
+                stop_visible = await self._page.get_by_role(
+                    "button",
+                    name="Interromper resposta (Esc)",
+                    exact=True,
+                ).is_visible()
 
-                    await self._capture_dom(
-                        diagnostic_id,
-                        "first_changed_text",
+                send_visible = await self._page.get_by_role(
+                    "button",
+                    name="Enviar",
+                    exact=True,
+                ).is_visible()
+
+                generation_state = (stop_visible, send_visible)
+
+                if generation_state != last_generation_state:
+                    print(
+                        "[perplexity-client] Geração: "
+                        f"interromper={stop_visible}; "
+                        f"enviar={send_visible}"
+                    )
+                    last_generation_state = generation_state
+
+                if stop_visible:
+                    generation_seen = True
+
+                generation_finished = (
+                    generation_seen
+                    and not stop_visible
+                    and send_visible
+                )
+
+                generation_unobserved = (
+                    not generation_seen
+                    and not stop_visible
+                    and send_visible
+                )
+
+                if not generation_finished and not generation_unobserved:
+                    previous = None
+                    continue
+
+                if generation_unobserved:
+                    print(
+                        "[perplexity-client] Geração rápida: "
+                        "transição de conclusão não observada."
                     )
 
-                observation = (
-                    await copy_buttons.count(),
-                    text,
-                )
+                current_ids = set(await entries.evaluate_all(
+                    "(elements) => elements.map("
+                    "el => el.getAttribute('data-workflow-entry'))"
+                ))
+                new_ids = current_ids - before_ids
+
+                if any(not value for value in new_ids):
+                    raise RuntimeError(
+                        "Consulta nova sem identificador válido."
+                    )
+
+                if len(new_ids) > 1:
+                    await self._capture_dom(
+                        diagnostic_id, "ambiguous_entries"
+                    )
+                    raise RuntimeError(
+                        "Mais de uma consulta nova detectada."
+                    )
+
+                if target_id is None:
+                    if not new_ids:
+                        continue
+
+                    target_id = next(iter(new_ids))
+                    print(
+                        "[perplexity-client] Consulta alvo: "
+                        f"entry={target_id}"
+                    )
+
+                elif new_ids and new_ids != {target_id}:
+                    raise RuntimeError(
+                        "Outra consulta apareceu durante a captura."
+                    )
+
+                if target_id not in current_ids:
+                    previous = None
+                    continue
+
+                text = await self._copy_last(entry_id=target_id)
+                observation = (target_id, text)
 
                 if observation != last_observation:
                     print(
-                        "[perplexity-client] Observação: "
-                        f"copiar={observation[0]}; "
-                        f"igual_baseline={text == baseline}; "
-                        f"texto={text[:160] if text else None!r}"
+                        "[perplexity-client] Cópia associada: "
+                        f"entry={target_id}; "
+                        f"caracteres={len(text) if text else 0}"
                     )
-
                     last_observation = observation
 
-                if (
-                    not text
-                    or text == baseline
-                    or text == prompt.strip()
-                ):
+                if not text:
                     previous = None
-                    stable_reads = 0
                     continue
 
+                if not observed_text:
+                    observed_text = True
+                    await self._capture_dom(
+                        diagnostic_id, "first_changed_text"
+                    )
+
                 if text == previous:
-                    stable_reads += 1
+                    await self._capture_dom(
+                        diagnostic_id, "accepted"
+                    )
+                    print(
+                        "[perplexity-client] Texto aceito: "
+                        f"entry={target_id}"
+                    )
+                    return text
 
-                    if stable_reads >= 1:
-                        await self._capture_dom(
-                            diagnostic_id,
-                            "accepted",
-                        )
+                previous = text
 
-                        return text
-
-                else:
-                    previous = text
-                    stable_reads = 0
-
-            await self._capture_dom(
-                diagnostic_id,
-                "timeout",
-            )
-
+            await self._capture_dom(diagnostic_id, "timeout")
             raise TimeoutError(
-                "Resposta não obtida dentro do tempo limite."
+                "Resposta da consulta nova não obtida "
+                "dentro do tempo limite."
             )
